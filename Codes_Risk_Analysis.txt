@@ -1,0 +1,427 @@
+
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+from datetime import datetime, timedelta
+
+# If you want Bayesian networks, install pgmpy:
+#   pip install pgmpy
+from pgmpy.estimators import HillClimbSearch, BicScore
+from pgmpy.models import BayesianModel
+
+np.random.seed(42)  # Reproducibility
+
+# =========================================================
+# 1. SYNTHETIC DATA GENERATION
+# =========================================================
+
+def generate_children_data(n_samples: int = 1000) -> pd.DataFrame:
+    """
+    Generate synthetic child online safety data.
+
+    Columns:
+      - Age (8–16)
+      - Platform (TikTalk, SnapChatJr, GameChat)
+      - MessageTime (hour of day 0–23)
+      - MessageText (symbolic template)
+      - DetectedRisk (StrangerContact, Grooming, Cyberbullying, Privacy, None)
+      - GuardianAlert (Yes/No)
+      - ActionTaken (Block, Warn, Monitor)
+      - LegalRuleMatched (e.g., ChildSafety.Rule15, GDPR-Kids.Clause4, None)
+    """
+    platforms = ["TikTalk", "SnapChatJr", "GameChat"]
+    risk_types = ["StrangerContact", "Grooming", "Cyberbullying", "PrivacyIssue", "None"]
+    legal_children_rules = ["ChildSafety.Rule15", "ChildSafety.Rule21", "GDPR-Kids.Clause4", "None"]
+
+    ages = np.random.randint(8, 17, size=n_samples)
+    platforms_sample = np.random.choice(platforms, size=n_samples, p=[0.4, 0.4, 0.2])
+    message_hours = np.random.randint(0, 24, size=n_samples)
+
+    # Simple symbolic message templates
+    base_texts = [
+        "Can we meet tomorrow at the park?",
+        "You should not tell anyone our secret.",
+        "Send me your photo, I won’t tell.",
+        "You are ugly and no one likes you.",
+        "Let’s play this game after school.",
+        "What is your home address?"
+    ]
+
+    message_texts = np.random.choice(base_texts, size=n_samples)
+
+    # Risk heuristic (purely synthetic)
+    detected_risk = []
+    guardian_alert = []
+    action_taken = []
+    legal_rule = []
+
+    for age, hour, text in zip(ages, message_hours, message_texts):
+        if "home address" in text or "meet tomorrow" in text:
+            r = "StrangerContact"
+        elif "photo" in text or "secret" in text:
+            r = "Grooming"
+        elif "ugly" in text:
+            r = "Cyberbullying"
+        else:
+            # small chance of PrivacyIssue, otherwise None
+            r = np.random.choice(["PrivacyIssue", "None"], p=[0.2, 0.8])
+
+        # Guardian alert and action
+        if r in ["StrangerContact", "Grooming", "Cyberbullying"]:
+            g = np.random.choice(["Yes", "No"], p=[0.8, 0.2])
+            a = np.random.choice(["Block", "Warn", "Monitor"], p=[0.7, 0.2, 0.1])
+            lr = np.random.choice(legal_children_rules, p=[0.4, 0.3, 0.2, 0.1])
+        elif r == "PrivacyIssue":
+            g = np.random.choice(["Yes", "No"], p=[0.6, 0.4])
+            a = np.random.choice(["Block", "Warn", "Monitor"], p=[0.4, 0.4, 0.2])
+            lr = np.random.choice(legal_children_rules, p=[0.3, 0.3, 0.3, 0.1])
+        else:
+            g = "No"
+            a = np.random.choice(["Monitor", "Warn"], p=[0.8, 0.2])
+            lr = "None"
+
+        detected_risk.append(r)
+        guardian_alert.append(g)
+        action_taken.append(a)
+        legal_rule.append(lr)
+
+    children_df = pd.DataFrame({
+        "Age": ages,
+        "Platform": platforms_sample,
+        "MessageTime": message_hours,
+        "MessageText": message_texts,
+        "DetectedRisk": detected_risk,
+        "GuardianAlert": guardian_alert,
+        "ActionTaken": action_taken,
+        "LegalRuleMatched": legal_rule
+    })
+
+    return children_df
+
+
+def generate_elderly_data(n_samples: int = 800) -> pd.DataFrame:
+    """
+    Generate synthetic elderly financial safety data.
+
+    Columns:
+      - Age (60–90)
+      - TransactionTime (hour of day 0–23)
+      - AmountAUD (positive, skewed)
+      - Location (Domestic, Foreign)
+      - DeviceUsed (KnownDevice, NewDevice, PublicPC)
+      - BehaviorAnomaly (Normal, ForeignTransfer, NightLogin, FastTransfer)
+      - LegalRuleMatched (FraudAct.Section21, AML.Rule12, ElderAct.Clause9, None)
+      - AlertType (Block, Review, None)
+    """
+    ages = np.random.randint(60, 91, size=n_samples)
+    hours = np.random.randint(0, 24, size=n_samples)
+
+    # Lognormal to simulate skewed transaction amounts
+    base_amounts = np.random.lognormal(mean=8, sigma=0.7, size=n_samples)  # ~exp(8) baseline
+    amounts = np.round(base_amounts, 2)
+
+    locations = np.random.choice(["Domestic", "Foreign"], size=n_samples, p=[0.8, 0.2])
+    devices = np.random.choice(["KnownDevice", "NewDevice", "PublicPC"], size=n_samples,
+                               p=[0.7, 0.2, 0.1])
+
+    behavior = []
+    legal_rule = []
+    alert_type = []
+
+    legal_elder_rules = ["FraudAct.Section21", "AML.Rule12", "ElderAct.Clause9", "None"]
+
+    for hour, amount, loc, dev in zip(hours, amounts, locations, devices):
+        if loc == "Foreign" and amount > 5000:
+            b = "ForeignTransfer"
+        elif hour >= 0 and hour <= 5 and dev != "KnownDevice":
+            b = "NightLogin"
+        elif amount > 10000:
+            b = "FastTransfer"
+        else:
+            b = "Normal"
+
+        if b in ["ForeignTransfer", "NightLogin", "FastTransfer"]:
+            lr = np.random.choice(legal_elder_rules, p=[0.4, 0.3, 0.2, 0.1])
+            at = np.random.choice(["Block", "Review", "None"], p=[0.6, 0.3, 0.1])
+        else:
+            lr = "None"
+            at = np.random.choice(["None", "Review"], p=[0.8, 0.2])
+
+        behavior.append(b)
+        legal_rule.append(lr)
+        alert_type.append(at)
+
+    elderly_df = pd.DataFrame({
+        "Age": ages,
+        "TransactionTime": hours,
+        "AmountAUD": amounts,
+        "Location": locations,
+        "DeviceUsed": devices,
+        "BehaviorAnomaly": behavior,
+        "LegalRuleMatched": legal_rule,
+        "AlertType": alert_type
+    })
+
+    return elderly_df
+
+
+children_df = generate_children_data()
+elderly_df = generate_elderly_data()
+
+# Optionally save
+children_df.to_csv("children_safety_synthetic.csv", index=False)
+elderly_df.to_csv("elderly_financial_synthetic.csv", index=False)
+
+print("Synthetic children data head:")
+print(children_df.head(), "\n")
+print("Synthetic elderly data head:")
+print(elderly_df.head(), "\n")
+
+# =========================================================
+# 2. DISCRETISATION & BAYESIAN NETWORK (SAGE-KG CORE)
+# =========================================================
+
+def discretize_quartiles(series: pd.Series, labels=("Q1", "Q2", "Q3", "Q4")) -> pd.Series:
+    """Discretise numerical series into quartile bins."""
+    return pd.qcut(series, q=4, labels=labels, duplicates="drop")
+
+
+def build_bn_for_children(df: pd.DataFrame) -> BayesianModel:
+    """
+    Build a simple Bayesian Network for the children data using:
+      - Hill Climbing
+      - BIC score
+    """
+    work_df = df.copy()
+
+    # Discretise numeric columns
+    work_df["AgeBin"] = discretize_quartiles(work_df["Age"])
+    work_df["MessageTimeBin"] = discretize_quartiles(work_df["MessageTime"])
+
+    # Use only discretised / categorical variables
+    bn_df = work_df[["AgeBin", "MessageTimeBin", "Platform", "DetectedRisk",
+                     "GuardianAlert", "ActionTaken", "LegalRuleMatched"]]
+
+    bic = BicScore(bn_df)
+    hc = HillClimbSearch(bn_df, scoring_method=bic)
+    best_model = hc.estimate()
+
+    print("Children BN edges:", best_model.edges())
+    return best_model
+
+
+def build_bn_for_elderly(df: pd.DataFrame) -> BayesianModel:
+    """
+    Build a simple Bayesian Network for the elderly data.
+    """
+    work_df = df.copy()
+    work_df["AgeBin"] = discretize_quartiles(work_df["Age"])
+    work_df["AmountBin"] = discretize_quartiles(work_df["AmountAUD"])
+    work_df["TimeBin"] = discretize_quartiles(work_df["TransactionTime"])
+
+    bn_df = work_df[["AgeBin", "AmountBin", "TimeBin", "Location",
+                     "DeviceUsed", "BehaviorAnomaly", "LegalRuleMatched",
+                     "AlertType"]]
+
+    bic = BicScore(bn_df)
+    hc = HillClimbSearch(bn_df, scoring_method=bic)
+    best_model = hc.estimate()
+
+    print("Elderly BN edges:", best_model.edges())
+    return best_model
+
+
+children_bn = build_bn_for_children(children_df)
+elderly_bn = build_bn_for_elderly(elderly_df)
+
+# Markov blankets for local explanation (symbolic SAGE-KG step)
+print("\nChildren Markov Blanket of DetectedRisk:",
+      children_bn.get_markov_blanket("DetectedRisk"))
+print("Elderly Markov Blanket of BehaviorAnomaly:",
+      elderly_bn.get_markov_blanket("BehaviorAnomaly"))
+
+# =========================================================
+# 3. LOCAL PERMUTATION DATA (for a single instance)
+# =========================================================
+
+def generate_permutations_for_child(row, n_perm: int = 300) -> pd.DataFrame:
+    """
+    Generate synthetic permutations around a single child instance.
+    - Age ±1 year with bounds [8,16]
+    - MessageTime ± 3 hours wrapped to [0,23]
+    - Platform random from same set
+    - MessageText drawn from same template pool
+    """
+    base_age = row["Age"]
+    base_time = row["MessageTime"]
+    platforms = ["TikTalk", "SnapChatJr", "GameChat"]
+    base_texts = [
+        "Can we meet tomorrow at the park?",
+        "You should not tell anyone our secret.",
+        "Send me your photo, I won’t tell.",
+        "You are ugly and no one likes you.",
+        "Let’s play this game after school.",
+        "What is your home address?"
+    ]
+
+    ages = np.clip(base_age + np.random.randint(-1, 2, size=n_perm), 8, 16)
+    times = (base_time + np.random.randint(-3, 4, size=n_perm)) % 24
+    plats = np.random.choice(platforms, size=n_perm)
+    msgs = np.random.choice(base_texts, size=n_perm)
+
+    perm_df = pd.DataFrame({
+        "Age": ages,
+        "MessageTime": times,
+        "Platform": plats,
+        "MessageText": msgs
+    })
+    return perm_df
+
+
+# Example: pick one high-risk child sample
+sample_child = children_df[children_df["DetectedRisk"].isin(
+    ["StrangerContact", "Grooming", "Cyberbullying"])
+].iloc[0]
+
+child_local_perm = generate_permutations_for_child(sample_child, n_perm=300)
+print("\nLocal permutations for one child instance (head):")
+print(child_local_perm.head())
+
+
+
+# ---- Figure: Types of Detected Online Risks for Children (Figure children_risk_types)
+risk_counts = children_df["DetectedRisk"].value_counts().sort_values(ascending=False)
+
+plt.figure()
+risk_counts.plot(kind="bar")
+plt.xlabel("Risk Type")
+plt.ylabel("Count")
+plt.title("Types of Detected Online Risks for Children")
+plt.tight_layout()
+plt.savefig("fig_children_risk_types.png", dpi=300)
+plt.close()
+
+# ---- Figure: System Actions Taken Against Detected Risks (Figure children_action_taken)
+action_counts = children_df["ActionTaken"].value_counts()
+
+plt.figure()
+action_counts.plot(kind="bar")
+plt.xlabel("Action Taken")
+plt.ylabel("Count")
+plt.title("System Actions Taken Against Detected Risks")
+plt.tight_layout()
+plt.savefig("fig_children_action_taken.png", dpi=300)
+plt.close()
+
+# ---- Figure: Guardian Notification by Risk Category (Figure guardian_alert_by_risk)
+guardian_by_risk = (children_df
+                    .groupby(["DetectedRisk", "GuardianAlert"])
+                    .size()
+                    .unstack(fill_value=0))
+
+plt.figure()
+guardian_by_risk.plot(kind="bar", stacked=True)
+plt.xlabel("Detected Risk")
+plt.ylabel("Count")
+plt.title("Guardian Notification by Risk Category")
+plt.tight_layout()
+plt.savefig("fig_guardian_alert_by_risk.png", dpi=300)
+plt.close()
+
+# ---- Figure: Temporal Risk Escalation Model (simplified)
+# Here we simulate that risk score grows with late-night times.
+children_df["RiskScore"] = np.where(
+    children_df["DetectedRisk"].isin(["StrangerContact", "Grooming", "Cyberbullying"]),
+    np.random.uniform(0.7, 1.0, size=len(children_df)),
+    np.random.uniform(0.0, 0.6, size=len(children_df))
+)
+# Bucket by time of day (Morning/Afternoon/Evening/Night) for a simple "escalation" view
+def time_bucket(hour):
+    if 6 <= hour < 12:
+        return "Morning"
+    elif 12 <= hour < 18:
+        return "Afternoon"
+    elif 18 <= hour < 24:
+        return "Evening"
+    else:
+        return "Night"
+
+children_df["TimeBucket"] = children_df["MessageTime"].apply(time_bucket)
+
+temporal_risk = children_df.groupby("TimeBucket")["RiskScore"].mean().reindex(
+    ["Morning", "Afternoon", "Evening", "Night"]
+)
+
+plt.figure()
+temporal_risk.plot(marker="o")
+plt.xlabel("Time Bucket")
+plt.ylabel("Average Risk Score")
+plt.title("Temporal Risk Escalation Model (Synthetic)")
+plt.tight_layout()
+plt.savefig("fig_temporal_risk_escalation.png", dpi=300)
+plt.close()
+
+# ---- Elderly Figures
+
+# Figure: Detected Legal Violations in Elderly User Activity
+elder_legal_counts = elderly_df["LegalRuleMatched"].value_counts()
+
+plt.figure()
+elder_legal_counts.plot(kind="bar")
+plt.xlabel("Legal Rule")
+plt.ylabel("Count")
+plt.title("Detected Legal Violations in Elderly User Activity")
+plt.tight_layout()
+plt.savefig("fig_elderly_legal_risks.png", dpi=300)
+plt.close()
+
+# Figure: Device Type During Anomaly
+anom_df = elderly_df[elderly_df["BehaviorAnomaly"] != "Normal"]
+device_counts = anom_df["DeviceUsed"].value_counts()
+
+plt.figure()
+device_counts.plot(kind="bar")
+plt.xlabel("Device Used")
+plt.ylabel("Count")
+plt.title("Device Type During Anomaly")
+plt.tight_layout()
+plt.savefig("fig_elderly_anomaly_device.png", dpi=300)
+plt.close()
+
+# Figure: Anomalous Financial Behaviors Among Elderly
+anom_behavior_counts = elderly_df["BehaviorAnomaly"].value_counts()
+
+plt.figure()
+anom_behavior_counts.plot(kind="bar")
+plt.xlabel("Behavior Anomaly")
+plt.ylabel("Count")
+plt.title("Anomalous Financial Behaviors Among Elderly")
+plt.tight_layout()
+plt.savefig("fig_elderly_anomalies.png", dpi=300)
+plt.close()
+
+# ---- Legal Rules Triggered (Children & Elderly)
+
+child_legal_counts = children_df["LegalRuleMatched"].value_counts()
+
+plt.figure()
+child_legal_counts.plot(kind="bar")
+plt.xlabel("Child Legal Rule")
+plt.ylabel("Count")
+plt.title("Legal Protections Triggered by Child Safety Risks")
+plt.tight_layout()
+plt.savefig("fig_children_legal_triggers.png", dpi=300)
+plt.close()
+
+elder_legal_counts = elderly_df["LegalRuleMatched"].value_counts()
+
+plt.figure()
+elder_legal_counts.plot(kind="bar")
+plt.xlabel("Elder Legal Rule")
+plt.ylabel("Count")
+plt.title("Legal Protections Triggered by Elderly Financial Risks")
+plt.tight_layout()
+plt.savefig("fig_elderly_legal_triggers.png", dpi=300)
+plt.close()
+
+print("Synthetic figures saved as PNG files in the current directory.")
